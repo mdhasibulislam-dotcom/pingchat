@@ -1,0 +1,12 @@
+# Local / editor / OS junk — never commit these.
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
+node_modules/
+.vscode/
+.idea/
+*.swp
+*~

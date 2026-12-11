@@ -98,6 +98,9 @@ function route() {
 }
 
 /* ---------- presence (who is online) ---------- */
+/* Public channel for now: switching to { config: { private: true } }
+ * requires Realtime Authorization + realtime.messages policies in SQL
+ * first, or presence breaks. See the note at the top of js/calls.js. */
 async function initPresence(user) {
   if (presenceChannel) { try { await presenceChannel.unsubscribe(); } catch (e) {} }
   presenceChannel = sb.channel('online', { config: { presence: { key: user.id } } });
@@ -227,11 +230,17 @@ async function boot() {
       route();
     }
     if (event === 'SIGNED_OUT') {
+      const wasSignedIn = !!PC.state.me;
       session = null;
       PC.state.me = null;
       PC.state.profile = null;
       endCallIfActive();
       location.hash = '#/login';
+      // Same reason as logout(): drop every channel/cache bound to the
+      // old user instead of letting the next login inherit them. Only
+      // when this tab actually had a user, so a signed-out boot cannot
+      // reload-loop.
+      if (wasSignedIn) { location.reload(); return; }
       route();
     }
   });

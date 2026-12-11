@@ -4,6 +4,28 @@
  * (see js/call-config.js). Without TURN, calls between two phones on
  * mobile data usually connect at the signaling level but carry no audio.
  * Call rows live in the `calls` table (status: ringing/accepted/declined/missed/ended).
+ *
+ * PRIVATE CHANNELS (not enabled yet, deliberately): passing
+ * { config: { private: true } } makes Realtime check RLS policies on
+ * realtime.messages before joining. Without those policies every join
+ * is refused and calls/typing/presence break, so the client switch
+ * must land together with the backend SQL, not before it. Required
+ * backend work, in order:
+ *   1. Enable Realtime Authorization for the project.
+ *   2. Policies on realtime.messages (SELECT = receive, INSERT = send):
+ *      - topic 'calls:<uid>': only that uid may SELECT; any signed-in
+ *        user may INSERT only if a ringing/active calls row links them
+ *        to <uid> (or, weaker, any authenticated user may INSERT).
+ *      - topic 'typing:<conversationId>': SELECT/INSERT only for
+ *        participants of that conversation.
+ *      - topic 'online' (presence): SELECT/INSERT for authenticated
+ *        users only (presence still shows all signed-in users).
+ *   3. Then add private:true to the channel configs in calls.js,
+ *      chats.js (typing) and app.js (presence), and call
+ *      sb.realtime.setAuth() after login / on token refresh.
+ * Until then these channels are public: anyone with the publishable
+ * key can subscribe. onOffer therefore verifies the calls-table row
+ * before ringing, but SDP/ICE/presence privacy needs the SQL above.
  */
 import { sb, PC, toast, avatarHtml, timeAgo, icon, ringtoneEnabled } from './config.js';
 import { ICE_SERVERS, CALL_TIMEOUT_MS } from './call-config.js';
@@ -17,6 +39,7 @@ let myChannel = null;
 let callsInitialized = false;
 const peerChannels = new Map();
 let current = null; // active or ringing call state
+let callStarting = false; // double-tap guard while startCall is in flight
 let ringCtx = null;
 let ringOsc = null;
 let ringGain = null;
@@ -140,6 +163,15 @@ function stopRingtone() {
 
 /* ---------- outgoing call ---------- */
 export async function startCall(conversationId, peer, kind) {
+  // `current` is only set after several awaits, so a fast double-tap
+  // used to start two calls. This flag is set synchronously.
+  if (callStarting) return;
+  callStarting = true;
+  try { await startCallInner(conversationId, peer, kind); }
+  finally { callStarting = false; }
+}
+
+async function startCallInner(conversationId, peer, kind) {
   if (!me) return;
   if (current) { toast('You are already in a call.', 'error'); return; }
   if (!peer || !peer.id) { toast('Cannot call this person right now.', 'error'); return; }
@@ -196,19 +228,14 @@ export async function startCall(conversationId, peer, kind) {
 
 /* ---------- incoming call ---------- */
 async function onOffer(payload) {
-  if (!payload || !payload.callId) return;
+  if (!payload || !payload.callId || !payload.from || !payload.from.id) return;
   if (current) {
     // Busy: auto-decline so the caller is not left ringing.
     await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
     return;
   }
-  // Blocked callers never get through: auto-decline silently.
-  const blockDir = await checkBlockDirection(payload.from.id);
-  if (blockDir !== 'none') {
-    await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
-    await updateCall(payload.callId, { status: 'declined' });
-    return;
-  }
+  // Claim the call slot synchronously, before any await, so two offers
+  // arriving together cannot both ring (competing-offer race).
   current = {
     callId: payload.callId, conversationId: payload.conversationId,
     peerId: payload.from.id, peer: { id: payload.from.id, full_name: payload.from.name, username: '' },
@@ -216,6 +243,32 @@ async function onOffer(payload) {
     direction: 'incoming', status: 'ringing', offer: payload.sdp,
     startedAt: null, timerId: null, timeoutId: null, pendingCandidates: []
   };
+  const dropOffer = async (decline) => {
+    if (current && current.callId === payload.callId) current = null;
+    if (decline) await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
+  };
+  // The broadcast channel is public until Realtime Authorization is
+  // enabled in SQL, so do not trust payload.from on its own: a real
+  // caller first inserts a `calls` row (caller = them, callee = me,
+  // status ringing). A spoofed offer has no such row and is dropped.
+  try {
+    const row = await sb.from('calls').select('id, caller_id, callee_id, status')
+      .eq('id', payload.callId).maybeSingle();
+    const c = row.data;
+    if (row.error || !c || c.caller_id !== payload.from.id || c.callee_id !== me.id || c.status !== 'ringing') {
+      await dropOffer(false);
+      return;
+    }
+  } catch (e) { await dropOffer(false); return; }
+  if (!current || current.callId !== payload.callId) return; // cancelled meanwhile
+  // Blocked callers never get through: auto-decline silently.
+  const blockDir = await checkBlockDirection(payload.from.id);
+  if (blockDir !== 'none') {
+    await updateCall(payload.callId, { status: 'declined' });
+    await dropOffer(true);
+    return;
+  }
+  if (!current || current.callId !== payload.callId) return;
   // Resolve the caller's profile for a proper avatar/name.
   try {
     const pr = await sb.from('profiles').select('id, username, full_name, avatar_url').eq('id', payload.from.id).maybeSingle();
@@ -240,6 +293,7 @@ async function onOffer(payload) {
 export async function acceptCall() {
   const c = current;
   if (!c || c.status !== 'ringing') return;
+  c.status = 'connecting'; // double-tap Accept must not answer twice
   clearTimeout(c.timeoutId);
   stopRingtone();
   $('incomingModal').hidden = true;
@@ -255,6 +309,10 @@ export async function acceptCall() {
     return;
   }
 
+  if (current !== c) { // caller cancelled while permission was pending
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
   const pc = makePeerConnection(c.callId, c.peerId);
   stream.getTracks().forEach((t) => pc.addTrack(t, stream));
   c.pc = pc;
@@ -563,7 +621,7 @@ export async function renderCallFriends() {
   const missing = partnerIds.filter((id) => !byId.has(id));
   if (missing.length) {
     try {
-      const pr = await sb.from('profiles').select('id, username, full_name, bio, avatar_url, is_public, created_at').in('id', missing);
+      const pr = await sb.from('profiles').select('id, username, full_name, avatar_url, is_public').in('id', missing);
       (pr.data || []).forEach((p) => byId.set(p.id, p));
     } catch (e) { /* ignore */ }
   }

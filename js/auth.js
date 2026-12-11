@@ -78,11 +78,24 @@ export async function ensureProfile(user) {
 }
 
 export async function logout() {
+  // Unlink this device's push subscription first, but never let a slow
+  // or blocked OneSignal SDK trap the user in the app.
+  try {
+    await Promise.race([
+      clearPushUser(),
+      new Promise((resolve) => setTimeout(resolve, 3000))
+    ]);
+  } catch (e) { /* push unlink is best-effort */ }
   try { await sb.auth.signOut(); } catch (e) { /* ignore */ }
-  clearPushUser(); // unlink this device's push subscription from the user
   PC.state.me = null;
   PC.state.profile = null;
+  // Full reload, deliberately: channels, presence, caches and the
+  // init-once guards are all bound to the previous user, so logging in
+  // as a different user without reloading breaks calls (still listening
+  // on the old user's channel) and can leak the previous user's state
+  // on a shared phone. A fresh page load is the safe teardown.
   location.hash = '#/login';
+  location.reload();
 }
 
 export function isRecoveryUrl() {
@@ -182,7 +195,7 @@ export function initAuth() {
     const email = document.getElementById('regEmail').value.trim();
     const p1 = document.getElementById('regPassword').value;
     const p2 = document.getElementById('regPassword2').value;
-    if (name.length < 2) return showMsg(out, 'Enter your full name.');
+    if (name.length < 2 || name.length > 60) return showMsg(out, 'Enter your full name (max 60 characters).');
     if (!usernameRe.test(uname)) return showMsg(out, 'Username must be 3–20 letters, numbers or underscores.');
     if (!emailRe.test(email)) return showMsg(out, 'Enter a valid email address.');
     if (p1.length < 8) return showMsg(out, 'Password must be at least 8 characters.');
