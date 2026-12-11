@@ -1,31 +1,34 @@
 /* PingChat v2 — calls: WebRTC audio/video calls.
- * Signaling: Supabase Realtime Broadcast on a per-user channel `calls:<userId>`.
- * Media: peer-to-peer WebRTC, Google free STUN + free OpenRelay TURN
- * (see js/call-config.js). Without TURN, calls between two phones on
- * mobile data usually connect at the signaling level but carry no audio.
+ * Signaling: Supabase Realtime Broadcast on the PRIVATE per-user topic
+ * `user-<userId>` (config: { private: true }). Media: peer-to-peer
+ * WebRTC, Google free STUN + free OpenRelay TURN (see
+ * js/call-config.js). Without TURN, calls between two phones on mobile
+ * data usually connect at the signaling level but carry no audio.
  * Call rows live in the `calls` table (status: ringing/accepted/declined/missed/ended).
  *
- * PRIVATE CHANNELS (not enabled yet, deliberately): passing
- * { config: { private: true } } makes Realtime check RLS policies on
- * realtime.messages before joining. Without those policies every join
- * is refused and calls/typing/presence break, so the client switch
- * must land together with the backend SQL, not before it. Required
- * backend work, in order:
- *   1. Enable Realtime Authorization for the project.
- *   2. Policies on realtime.messages (SELECT = receive, INSERT = send):
- *      - topic 'calls:<uid>': only that uid may SELECT; any signed-in
- *        user may INSERT only if a ringing/active calls row links them
- *        to <uid> (or, weaker, any authenticated user may INSERT).
- *      - topic 'typing:<conversationId>': SELECT/INSERT only for
- *        participants of that conversation.
- *      - topic 'online' (presence): SELECT/INSERT for authenticated
- *        users only (presence still shows all signed-in users).
- *   3. Then add private:true to the channel configs in calls.js,
- *      chats.js (typing) and app.js (presence), and call
- *      sb.realtime.setAuth() after login / on token refresh.
- * Until then these channels are public: anyone with the publishable
- * key can subscribe. onOffer therefore verifies the calls-table row
- * before ringing, but SDP/ICE/presence privacy needs the SQL above.
+ * PRIVATE CHANNELS — deploy sequencing matters:
+ * Call signaling (`user-<uid>`), typing (`conv-<conversationId>`,
+ * js/chats.js) and presence (`presence-global`, js/app.js) all join
+ * with { config: { private: true } }, so Realtime checks the RLS
+ * policies on realtime.messages (SELECT = receive, INSERT = send)
+ * before letting a client join. Therefore:
+ *   1. The SQL policies for these exact topics must be applied
+ *      BEFORE or together with deploying this client — without them
+ *      every private join is refused and calls/typing/presence break.
+ *      (Policies written for the old public topics `calls:<uid>`,
+ *      `typing:<conversationId>` and `online` do NOT cover the new
+ *      topics.)
+ *   2. Deploy the updated web client and the updated Android client
+ *      (both use the same topics and payloads).
+ *   3. Only AFTER both updated clients are in users' hands, turn OFF
+ *      "Allow public access" in the Supabase Dashboard Realtime
+ *      settings. Turning it off earlier breaks old clients still on
+ *      the public topics; leaving it on means the old public topics
+ *      remain joinable by anyone with the publishable key.
+ * js/app.js calls sb.realtime.setAuth(session token) before any of
+ * these channels subscribe, and again on token refresh.
+ * onOffer still verifies the calls-table row before ringing, so a
+ * spoofed offer cannot ring the phone even if a policy is too loose.
  */
 import { sb, PC, toast, avatarHtml, timeAgo, icon, ringtoneEnabled } from './config.js';
 import { ICE_SERVERS, CALL_TIMEOUT_MS } from './call-config.js';
@@ -61,7 +64,7 @@ export function initCalls(user) {
     }
   });
   if (myChannel) return;
-  myChannel = sb.channel('calls:' + user.id)
+  myChannel = sb.channel('user-' + user.id, { config: { private: true } })
     .on('broadcast', { event: 'call-offer' }, ({ payload }) => onOffer(payload))
     .on('broadcast', { event: 'call-answer' }, ({ payload }) => onAnswer(payload))
     .on('broadcast', { event: 'ice-candidate' }, ({ payload }) => onCandidate(payload))
@@ -79,7 +82,7 @@ export function initCalls(user) {
  * after a successful subscription; a failed channel is never cached. */
 async function peerChannel(peerId) {
   if (peerChannels.has(peerId)) return peerChannels.get(peerId);
-  const ch = sb.channel('calls:' + peerId);
+  const ch = sb.channel('user-' + peerId, { config: { private: true } });
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Signaling channel timed out')), 10000);
@@ -247,8 +250,9 @@ async function onOffer(payload) {
     if (current && current.callId === payload.callId) current = null;
     if (decline) await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
   };
-  // The broadcast channel is public until Realtime Authorization is
-  // enabled in SQL, so do not trust payload.from on its own: a real
+  // Even on the private channel, do not trust payload.from on its
+  // own (a signed-in user may be allowed to INSERT to a friend's
+  // topic): a real
   // caller first inserts a `calls` row (caller = them, callee = me,
   // status ringing). A spoofed offer has no such row and is dropped.
   try {

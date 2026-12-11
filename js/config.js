@@ -19,6 +19,17 @@ export const sb = createClient(SUPABASE_URL, SUPABASE_KEY, {
   realtime: { params: { eventsPerSecond: 10 } }
 });
 
+/* Private Realtime channels (calls / typing / presence) are authorized
+ * against the user's JWT, so hand Realtime the current session token
+ * before subscribing to any of them, and again on every token refresh
+ * (js/app.js does both). Without this the joins are refused once the
+ * realtime.messages policies are applied. */
+export async function setRealtimeAuth(accessToken) {
+  if (!accessToken) return;
+  try { await sb.realtime.setAuth(accessToken); }
+  catch (e) { console.warn('realtime.setAuth failed', e); }
+}
+
 /* Shared app state (single source of truth for the signed-in user). */
 export const PC = {
   state: {

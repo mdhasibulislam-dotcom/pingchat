@@ -361,9 +361,10 @@ function subscribeRoom(id) {
         }
       })
     .subscribe();
-  // Public channel for now (private:true needs backend Realtime
-  // Authorization policies first — see js/calls.js header note).
-  typingChannel = sb.channel('typing:' + id)
+  // Private channel: only conversation participants may join/send
+  // (realtime.messages policies — see the sequencing note at the top
+  // of js/calls.js). Payloads are unchanged.
+  typingChannel = sb.channel('conv-' + id, { config: { private: true } })
     .on('broadcast', { event: 'typing' }, (payload) => {
       if (payload.payload.user_id === me.id) return;
       showTyping();

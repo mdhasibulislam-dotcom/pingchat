@@ -1,5 +1,10 @@
-/* PingChat v2 — authentication (login / register / forgot / reset / logout).
+/* PingChat v2 — authentication (login / register / forgot / reset /
+ * logout, plus the MFA TOTP step-up screen).
  * Works with the SPA hash router: views are sections in index.html.
+ * MFA enrolment is NOT offered on web yet (no enrolment UI in
+ * Settings); this file only challenges an already-enrolled factor,
+ * e.g. one added from the Android app. Accounts without a verified
+ * factor are never challenged.
  */
 import { sb, PC, toast, friendlyError, icon } from './config.js';
 import { showMsg } from './ui.js';
@@ -100,6 +105,105 @@ export async function logout() {
 
 export function isRecoveryUrl() {
   return location.hash.indexOf('type=recovery') !== -1;
+}
+
+/* ------------------------- MFA step-up (TOTP) ------------------------- */
+let mfaFactorId = null;
+let mfaOnVerified = null;
+let mfaVerifying = false;
+
+export function showMfaView() {
+  document.getElementById('authRoot').hidden = false;
+  document.getElementById('appLayout').hidden = true;
+  document.body.classList.remove('in-chat');
+  ['login', 'register', 'reset'].forEach((v) => { document.getElementById('view-' + v).hidden = true; });
+  document.getElementById('view-mfa').hidden = false;
+}
+
+/* Called by js/app.js after login / session restore, before the app
+ * is set up. Returns true when a step-up is required (the code-entry
+ * screen is shown and onVerified runs after a correct code); returns
+ * false when the user may proceed straight into the app — no verified
+ * factor, or the session is already aal2. */
+export async function checkMfaStepUp(onVerified) {
+  let aal;
+  try { aal = await sb.auth.mfa.getAuthenticatorAssuranceLevel(); }
+  catch (e) { console.warn('MFA assurance check failed', e); return false; }
+  if (!aal || aal.error || !aal.data) {
+    // Could not determine the assurance level (e.g. transient network
+    // failure): let the user in rather than locking everyone out.
+    // A determined aal1-with-factor session is always challenged.
+    if (aal && aal.error) console.warn('MFA assurance check failed', aal.error);
+    return false;
+  }
+  if (!(aal.data.currentLevel === 'aal1' && aal.data.nextLevel === 'aal2')) return false;
+
+  mfaOnVerified = onVerified;
+  mfaFactorId = null;
+  const out = document.getElementById('mfaMsg');
+  const btn = document.getElementById('mfaBtn');
+  const input = document.getElementById('mfaCode');
+  showMsg(out, '');
+  input.value = '';
+  btn.disabled = true;
+  showMfaView();
+  input.focus();
+
+  let factors;
+  try { factors = await sb.auth.mfa.listFactors(); }
+  catch (e) { factors = { error: e }; }
+  const totp = (factors && factors.data && factors.data.totp) || [];
+  const factor = totp.filter((f) => f.status === 'verified')[0] || totp[0] || null;
+  if (!factor) {
+    showMsg(out, 'No authenticator app is set up for this account, so the code cannot be checked here. Sign out and try again, or use the Android app.');
+    return true;
+  }
+  mfaFactorId = factor.id;
+  btn.disabled = false;
+  return true;
+}
+
+async function submitMfaCode() {
+  if (mfaVerifying) return;
+  const out = document.getElementById('mfaMsg');
+  const btn = document.getElementById('mfaBtn');
+  const input = document.getElementById('mfaCode');
+  const code = input.value.replace(/\D/g, '');
+  if (!/^\d{6}$/.test(code)) return showMsg(out, 'Enter the 6-digit code from your authenticator app.');
+  if (!mfaFactorId) return showMsg(out, 'No authenticator app is set up for this account. Sign out and try again.');
+  showMsg(out, '');
+  mfaVerifying = true;
+  busy(btn, true, 'Verifying…');
+  try {
+    // A fresh challenge per attempt, so an expired challenge can
+    // never block a retry with a fresh code.
+    const ch = await sb.auth.mfa.challenge({ factorId: mfaFactorId });
+    if (ch.error || !ch.data) {
+      showMsg(out, 'Could not start verification. Check your connection and try again.');
+      return;
+    }
+    const r = await sb.auth.mfa.verify({ factorId: mfaFactorId, challengeId: ch.data.id, code });
+    if (r.error) {
+      input.value = '';
+      input.focus();
+      const m = r.error.message || '';
+      showMsg(out, /invalid|expired|code/i.test(m)
+        ? 'That code is incorrect or has expired. Enter the current 6-digit code and try again.'
+        : friendlyError(r.error));
+      return;
+    }
+    input.value = '';
+    showMsg(out, '');
+    const cb = mfaOnVerified;
+    mfaOnVerified = null;
+    mfaFactorId = null;
+    if (cb) await cb();
+  } catch (err) {
+    showMsg(out, friendlyError(err));
+  } finally {
+    mfaVerifying = false;
+    busy(btn, false);
+  }
 }
 
 export function initAuth() {
@@ -267,6 +371,17 @@ export function initAuth() {
     showMsg(out, 'Password updated. Taking you to PingChat…', 'success');
     setTimeout(() => { location.hash = '#/chats'; }, 900);
   });
+
+  /* ------------------------- MFA step-up form ------------------------- */
+  const mfaForm = document.getElementById('mfaForm');
+  if (mfaForm) {
+    const mfaInput = document.getElementById('mfaCode');
+    mfaInput.addEventListener('input', () => {
+      mfaInput.value = mfaInput.value.replace(/\D/g, '').slice(0, 6);
+    });
+    mfaForm.addEventListener('submit', (e) => { e.preventDefault(); submitMfaCode(); });
+    document.getElementById('mfaSignOutBtn').addEventListener('click', logout);
+  }
 
   // Recovery links land with #access_token=…&type=recovery — show the
   // new-password panel instead of the forgot panel.

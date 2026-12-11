@@ -6,7 +6,7 @@ Same features as the original PingChat, rebuilt from scratch as a single-page ap
 
 ## Features
 
-- **Auth** — email + password login / register, **Continue with Google**, unique usernames (3–20 chars, live availability check), forgot / reset password, email confirmation flow. Logging out reloads the app so no state from the previous user leaks into the next login on a shared phone.
+- **Auth** — email + password login / register, **Continue with Google**, unique usernames (3–20 chars, live availability check), forgot / reset password, email confirmation flow. Logging out reloads the app so no state from the previous user leaks into the next login on a shared phone. **Two-step verification (MFA) step-up:** if the account has a verified authenticator (TOTP) factor, login / session restore shows a 6-digit code screen before entering the app (with a sign-out option); accounts without a factor are unaffected. **Enrolment is not offered on web yet** — there is no MFA setup UI in Settings; factors are added from the Android app.
 - **Chats** — conversation list with unread badges and last-message preview, realtime messages, typing indicator, read ticks (sent / delivered / seen). History loads the **newest 200 messages** first, with a **Load older messages** button for earlier pages. Message bubbles shrink to fit their text. **Long-press** a message (or right-click) for its menu: React (emoji picker), Reply (with a quoted preview above the composer and a tappable quote that jumps to the original), Copy, Delete for me and Delete for everyone (own messages). Reactions show as small chips under the bubble and update live for both sides. If sending fails, your typed text is restored so you can retry — it is not lost.
 - **Voice messages (view-once)** — tap the mic button in the composer to record (up to 2 minutes), preview it, then send. The voice uploads to Supabase Storage (bucket `voice-messages`, 5 MB, audio only) and arrives as a playable bubble with a progress bar. No public file URL is stored; playback uses a short-lived **signed URL**. When the **recipient** listens all the way to the end (seeking to the end is blocked), the message row is deleted from the database — pausing or stopping early does not count, and playing your own sent voice never deletes it. **Honest limit:** permanently removing the audio *file* from Storage needs the backend change (private bucket + server-side delete, see “Backend hardening still required” below); until that SQL is applied the app reports it if the file could not be removed, instead of claiming it is gone.
 - **Audio & video calls** — WebRTC peer-to-peer calls with Supabase Realtime Broadcast signaling (Google STUN + shared OpenRelay TURN, see `js/call-config.js`). Incoming-call modal with ringtone, mute / camera toggles, live timer, call history with call-back buttons, 30-second no-answer → missed. Calls to or from a blocked user are refused (incoming calls from someone you blocked auto-decline).
@@ -38,7 +38,7 @@ css/app.css           Design system (light/dark via CSS variables)
 js/config.js          Supabase client + helpers (toast, avatar, icons, time)
 js/call-config.js     STUN + shared OpenRelay TURN
 js/app.js             Bootstrap + hash router + auth guard + presence
-js/auth.js            Login / register / forgot / reset / logout
+js/auth.js            Login / register / forgot / reset / logout / MFA step-up
 js/chats.js           Conversations, messages, typing, read ticks, reactions, replies, deletes, view-once voice
 js/calls.js           WebRTC call engine + call UI + call history
 js/people.js          People directory + friend requests (tabs, actions)
@@ -161,10 +161,26 @@ security, anyone can call the Supabase API directly:
   (`REVOKE EXECUTE ... FROM PUBLIC, anon, authenticated`).
 - Private profiles need a view/RPC + column grants so `bio` /
   `created_at` are not readable by non-friends through the API.
-- Realtime signaling/typing/presence need private channels
-  (Realtime Authorization + `realtime.messages` policies; the exact
-  policy shape is documented at the top of `js/calls.js`). The client
-  switch to `private: true` must land together with that SQL.
+- Realtime signaling/typing/presence now use **private channels**
+  (`user-<uid>` for calls, `conv-<conversationId>` for typing,
+  `presence-global` for presence; payloads unchanged). This only
+  works with the matching backend, in this order:
+  1. **Apply the SQL first (or together with the deploy):** RLS
+     policies on `realtime.messages` for those exact topics
+     (SELECT = receive, INSERT = send). Without them every private
+     join is refused and calls/typing/presence break. Policies for
+     the old public topics (`calls:<uid>`, `typing:<conversationId>`,
+     `online`) do not cover the new topics.
+  2. **Deploy both updated clients** (this web app and the Android
+     app, which uses the same topics/payloads).
+  3. **Only after both updated clients are in users' hands**, turn
+     OFF "Allow public access" in the Supabase Dashboard Realtime
+     settings. Turning it off earlier breaks old clients still on
+     the public topics; leaving it on leaves those old topics
+     joinable by anyone with the publishable key.
+  The same sequencing is documented at the top of `js/calls.js`.
+  The `postgres_changes` channels (`messages-feed`, `reactions-feed`,
+  `friendships-feed`, `room:<id>`) are unchanged.
 - View-once voice needs a private `voice-messages` bucket with a
   participant SELECT policy and server-side file deletion on consume.
 - Length limits (message ≤ 2000 chars etc.), an unfriend action, and

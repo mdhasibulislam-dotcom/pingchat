@@ -5,8 +5,8 @@
  * Root URL (#/ or empty) shows login when signed out, chats when signed in.
  * There is deliberately NO landing page.
  */
-import { sb, PC, toast, avatarHtml, icon, onPresenceChange, emitPresenceChange } from './config.js';
-import { initAuth, ensureProfile, isRecoveryUrl } from './auth.js';
+import { sb, PC, toast, avatarHtml, icon, onPresenceChange, emitPresenceChange, setRealtimeAuth } from './config.js';
+import { initAuth, ensureProfile, isRecoveryUrl, checkMfaStepUp, showMfaView } from './auth.js';
 import { initChats, openConversation, closeChat, refreshConversations } from './chats.js';
 import { initCalls, endCallIfActive, renderCallFriends } from './calls.js';
 import { initPeople, loadPeople } from './people.js';
@@ -20,6 +20,14 @@ const APP_VIEWS = ['chats', 'chat', 'calls', 'people', 'profile', 'settings'];
 let session = null;
 let presenceChannel = null;
 let booted = false;
+/* MFA gate: 'idle' | 'checking' (assurance level being determined —
+ * routing waits, so the app never flashes before the code screen) |
+ * 'mfa' (code screen shown, app not set up yet) | 'done'. */
+let gateState = 'idle';
+let gateUserId = null;
+let gateWorkStarted = false;
+let setupPromise = null;
+let setupUserId = null;
 
 function parseHash() {
   const raw = location.hash.replace(/^#\/?/, '');
@@ -57,6 +65,7 @@ function showAuthView(name) {
   $('appLayout').hidden = true;
   document.body.classList.remove('in-chat');
   AUTH_VIEWS.forEach((v) => { $('view-' + v).hidden = v !== name; });
+  $('view-mfa').hidden = true;
   if (name === 'reset' && isRecoveryUrl()) {
     $('forgotWrap').hidden = true;
     $('newPassWrap').hidden = false;
@@ -86,6 +95,12 @@ function showAppView(name, param) {
 
 function route() {
   if (isRecoveryUrl()) { showAuthView('reset'); return; }
+  // MFA step-up pending: the code screen stays up whatever the hash
+  // says, and the app behind it is not set up yet.
+  if (gateState === 'mfa') { showMfaView(); return; }
+  // Assurance level still being checked after login: keep the current
+  // auth screen instead of flashing the app.
+  if (gateState === 'checking') return;
   const { name, param } = parseHash();
   if (!session) {
     showAuthView(AUTH_VIEWS.includes(name) ? name : 'login');
@@ -98,12 +113,13 @@ function route() {
 }
 
 /* ---------- presence (who is online) ---------- */
-/* Public channel for now: switching to { config: { private: true } }
- * requires Realtime Authorization + realtime.messages policies in SQL
- * first, or presence breaks. See the note at the top of js/calls.js. */
+/* Private channel on the shared `presence-global` topic: signed-in
+ * users only (realtime.messages policies). The SQL policies must be
+ * applied before/with this deploy — see the sequencing note at the
+ * top of js/calls.js. Presence key/payload are unchanged. */
 async function initPresence(user) {
   if (presenceChannel) { try { await presenceChannel.unsubscribe(); } catch (e) {} }
-  presenceChannel = sb.channel('online', { config: { presence: { key: user.id } } });
+  presenceChannel = sb.channel('presence-global', { config: { private: true, presence: { key: user.id } } });
   presenceChannel.on('presence', { event: 'sync' }, () => {
     const state = presenceChannel.presenceState();
     PC.state.online = new Set(Object.keys(state));
@@ -176,6 +192,69 @@ async function setupUser(user) {
   refreshConversations();
 }
 
+/* Run setupUser at most once per signed-in user (boot session restore
+ * and the SIGNED_IN event can both fire for the same login). A failed
+ * setup clears the cache so a later SIGNED_IN can retry. */
+function setupUserOnce(user) {
+  if (setupPromise && setupUserId === user.id) return setupPromise;
+  setupUserId = user.id;
+  setupPromise = setupUser(user).catch((e) => {
+    setupPromise = null;
+    setupUserId = null;
+    throw e;
+  });
+  return setupPromise;
+}
+
+function markGateChecking(userId) {
+  if (gateUserId !== userId) {
+    gateUserId = userId;
+    gateState = 'checking';
+    gateWorkStarted = false;
+  }
+}
+
+/* Single entry point for a signed-in session (boot restore + login):
+ * realtime auth first, then the MFA step-up gate, then setupUser.
+ * Password-recovery links skip the gate so an MFA user who forgot
+ * their password is not locked out of resetting it. */
+async function handleSession(sess) {
+  session = sess;
+  markGateChecking(sess.user.id);
+  if (gateWorkStarted) return;
+  gateWorkStarted = true;
+  try {
+    // Private Realtime channels authorize against this token; it must
+    // be set before setupUser subscribes to any of them.
+    await setRealtimeAuth(sess.access_token);
+    if (!isRecoveryUrl()) {
+      const pending = await checkMfaStepUp(async () => {
+        gateState = 'done';
+        // Verifying minted a fresh aal2 session: point Realtime at
+        // its token before subscribing to the private channels.
+        try {
+          const r = await sb.auth.getSession();
+          if (r.data && r.data.session) {
+            session = r.data.session;
+            await setRealtimeAuth(session.access_token);
+          }
+        } catch (e) { console.warn('getSession after MFA failed', e); }
+        try { await setupUserOnce(sess.user); } catch (e) { console.warn('setupUser failed', e); }
+        if (parseHash().name === '' || AUTH_VIEWS.includes(parseHash().name)) location.hash = '#/chats';
+        route();
+      });
+      if (pending) { gateState = 'mfa'; return; }
+    }
+    gateState = 'done';
+    await setupUserOnce(sess.user);
+  } catch (e) {
+    gateState = 'idle';
+    gateUserId = null;
+    gateWorkStarted = false;
+    throw e;
+  }
+}
+
 async function boot() {
   if (booted) return;
   booted = true;
@@ -218,20 +297,36 @@ async function boot() {
     toast('Could not reach the server. Check your connection.', 'error');
   }
   if (s) {
-    session = s;
-    try { await setupUser(s.user); } catch (e) { console.warn('setupUser failed', e); }
+    try { await handleSession(s); } catch (e) { console.warn('handleSession failed', e); }
   }
 
-  sb.auth.onAuthStateChange(async (event, sess) => {
+  sb.auth.onAuthStateChange((event, sess) => {
+    if ((event === 'TOKEN_REFRESHED' || event === 'MFA_CHALLENGE_VERIFIED' || event === 'USER_UPDATED') && sess) {
+      // Keep private-channel authorization on the fresh token, or
+      // joins start failing when the old one expires.
+      session = sess;
+      setRealtimeAuth(sess.access_token);
+    }
     if (event === 'SIGNED_IN' && sess) {
       session = sess;
-      try { await setupUser(sess.user); } catch (e) { console.warn('setupUser failed', e); }
-      if (parseHash().name === '' || AUTH_VIEWS.includes(parseHash().name)) location.hash = '#/chats';
-      route();
+      // Mark the gate synchronously so route() cannot flash the app,
+      // then do the work after this callback returns: calling Supabase
+      // auth APIs (the MFA check) from inside onAuthStateChange can
+      // deadlock on the auth lock.
+      markGateChecking(sess.user.id);
+      setTimeout(async () => {
+        try { await handleSession(sess); } catch (e) { console.warn('handleSession failed', e); }
+        if (gateState === 'mfa') { showMfaView(); return; }
+        if (parseHash().name === '' || AUTH_VIEWS.includes(parseHash().name)) location.hash = '#/chats';
+        route();
+      }, 0);
     }
     if (event === 'SIGNED_OUT') {
       const wasSignedIn = !!PC.state.me;
       session = null;
+      gateState = 'idle';
+      gateUserId = null;
+      gateWorkStarted = false;
       PC.state.me = null;
       PC.state.profile = null;
       endCallIfActive();
