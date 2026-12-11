@@ -168,7 +168,8 @@ async function onSave(e) {
   const name = $('pfName').value.trim();
   const uname = $('pfUsername').value.trim().toLowerCase();
   const bio = $('pfBio').value.trim();
-  if (name.length < 2) return showMsg(out, 'Enter your full name.');
+  if (name.length < 2 || name.length > 60) return showMsg(out, 'Enter your full name (max 60 characters).');
+  if (bio.length > 120) return showMsg(out, 'Bio must be 120 characters or less.');
   if (!usernameRe.test(uname)) return showMsg(out, 'Username must be 3–20 letters, numbers or underscores.');
   showMsg(out, '');
   btn.disabled = true;

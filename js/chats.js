@@ -17,7 +17,12 @@ let feedChannel = null;
 let reactionsChannel = null;
 let renderedMsgIds = new Set();
 let typingTimeout = null;
-let typingVisibleFor = null;
+let openToken = 0;            // stale-guard: only the latest openConversation may render
+let loadedMessages = [];      // messages currently shown, oldest -> newest
+let hasOlderMessages = false; // a full page came back, so older ones may exist
+let loadingOlder = false;
+const MESSAGE_PAGE = 200;
+const MAX_MESSAGE_CHARS = 2000; // matches the composer maxlength and the DB cap
 
 let messagesById = new Map(); // rendered message id -> row
 let replyTargets = new Map(); // reply_to_id -> row | null (null = deleted / not visible)
@@ -46,6 +51,7 @@ export function initChats(user) {
   $('chatWho').addEventListener('click', () => { if (activeOther) openProfilePreview(activeOther); });
   $('replyBarCancel').innerHTML = icon('x', 16);
   $('replyBarCancel').addEventListener('click', clearReply);
+  $('loadOlderBtn').addEventListener('click', loadOlderMessages);
   $('micBtn').addEventListener('click', onMicClick);
   $('voiceRecStop').addEventListener('click', stopVoiceRecording);
   $('voicePrevPlay').addEventListener('click', togglePreviewPlayback);
@@ -153,7 +159,7 @@ export async function refreshConversations() {
   const otherIds = [...new Set((allPartsR.data || []).map((p) => p.user_id).filter((id) => id !== me.id))];
   let profilesById = new Map();
   if (otherIds.length) {
-    const pr = await sb.from('profiles').select('id, username, full_name, bio, avatar_url, is_public, created_at').in('id', otherIds);
+    const pr = await sb.from('profiles').select('id, username, full_name, avatar_url, is_public').in('id', otherIds);
     if (!pr.error) profilesById = new Map((pr.data || []).map((p) => [p.id, p]));
   }
   const convMeta = new Map((convsR.data || []).map((c) => [c.id, c]));
@@ -224,6 +230,7 @@ export async function getConversationIdWith(peerId) {
 /* ---------- open chat ---------- */
 export async function openConversation(id) {
   if (!me) return;
+  const token = ++openToken;
   activeId = id;
   PC.state.activeConversationId = id;
   renderedMsgIds = new Set();
@@ -231,8 +238,11 @@ export async function openConversation(id) {
   replyTargets = new Map();
   reactionsByMsg = new Map();
   consumedVoiceIds = new Set();
+  loadedMessages = [];
+  hasOlderMessages = false;
+  updateLoadOlderButton();
   stopPlayingAudio();
-  audioEls.forEach((e) => { try { e.audio.pause(); } catch (err) {} });
+  audioEls.forEach((e) => { try { if (e.audio) e.audio.pause(); } catch (err) {} });
   audioEls.clear();
   stopVoiceRecording();
   cancelVoicePreview();
@@ -254,11 +264,12 @@ export async function openConversation(id) {
       const otherPart = (parts.data || []).find((p) => p.user_id !== me.id);
       otherLastReadAt = otherPart ? otherPart.last_read_at : null;
       if (otherPart && !activeOther) {
-        const pr = await sb.from('profiles').select('id, username, full_name, bio, avatar_url, is_public, created_at').eq('id', otherPart.user_id).maybeSingle();
+        const pr = await sb.from('profiles').select('id, username, full_name, avatar_url, is_public').eq('id', otherPart.user_id).maybeSingle();
         if (pr.data) activeOther = pr.data;
       }
     }
   } catch (e) { console.warn('load participants failed', e); }
+  if (token !== openToken) return; // a newer chat was opened meanwhile
   if (partsOk && !isParticipant) {
     toast('You are not part of this conversation.', 'error');
     closeChat();
@@ -270,43 +281,32 @@ export async function openConversation(id) {
   $('msgList').innerHTML = '<div class="empty">Loading messages…</div>';
   let msgs = [];
   try {
+    // Newest page first (descending), then flipped back to chronological
+    // order for display. Ascending + limit would load the OLDEST 200 and
+    // newer messages would vanish once a chat passed 200 messages.
     const r = await sb.from('messages').select('id, conversation_id, sender_id, body, created_at, reply_to_id, kind, media_url, media_path, view_once')
-      .eq('conversation_id', id).order('created_at', { ascending: true }).limit(200);
+      .eq('conversation_id', id).order('created_at', { ascending: false }).limit(MESSAGE_PAGE);
     if (r.error) throw r.error;
-    msgs = r.data || [];
+    msgs = (r.data || []).slice().reverse();
+    hasOlderMessages = (r.data || []).length === MESSAGE_PAGE;
   } catch (e) {
+    if (token !== openToken) return;
     $('msgList').innerHTML = '<div class="empty">Could not load messages. Check your connection and try again.</div>';
     return;
   }
+  if (token !== openToken) return;
   // Resolve reply targets (for quotes) before rendering.
-  const replyIds = [...new Set(msgs.map((m) => m.reply_to_id).filter(Boolean))];
-  const missing = replyIds.filter((x) => !replyTargets.has(x));
-  if (missing.length) {
-    try {
-      const tr = await sb.from('messages').select('id, sender_id, body, kind').in('id', missing);
-      if (!tr.error) {
-        (tr.data || []).forEach((t) => replyTargets.set(t.id, t));
-        missing.forEach((x) => { if (!replyTargets.has(x)) replyTargets.set(x, null); });
-      }
-    } catch (e) { /* quotes fill in later via ensureReplyTarget */ }
-  }
-  $('msgList').innerHTML = '';
-  msgs.forEach((m) => appendMessage(m, false));
+  await resolveReplyTargets(msgs);
+  if (token !== openToken) return;
+  // Keep any realtime message that arrived while this page was loading.
+  const extra = loadedMessages.filter((m) => !msgs.some((x) => x.id === m.id));
+  loadedMessages = msgs.concat(extra)
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  renderLoadedMessages();
+  updateLoadOlderButton();
   // Reactions for the loaded messages.
-  const ids = msgs.map((m) => m.id);
-  if (ids.length) {
-    try {
-      const rr = await sb.from('message_reactions').select('message_id, user_id, emoji').in('message_id', ids);
-      if (!rr.error) {
-        (rr.data || []).forEach((row) => {
-          const list = reactionsByMsg.get(row.message_id) || [];
-          list.push(row);
-          reactionsByMsg.set(row.message_id, list);
-        });
-        ids.forEach((x) => renderReactions(x));
-      }
-    } catch (e) { /* reactions are best-effort */ }
-  }
+  await loadReactions(msgs.map((m) => m.id));
+  if (token !== openToken) return;
   scrollToBottom();
   subscribeRoom(id);
   markRead();
@@ -324,6 +324,7 @@ export async function openConversation(id) {
 }
 
 export function closeChat() {
+  openToken += 1; // any in-flight openConversation must not render after close
   activeId = null;
   activeOther = null;
   PC.state.activeConversationId = null;
@@ -333,6 +334,9 @@ export function closeChat() {
   stopPlayingAudio();
   clearReply();
   closeMsgMenu();
+  loadedMessages = [];
+  hasOlderMessages = false;
+  updateLoadOlderButton();
   renderConversationLists();
 }
 
@@ -357,10 +361,12 @@ function subscribeRoom(id) {
         }
       })
     .subscribe();
+  // Public channel for now (private:true needs backend Realtime
+  // Authorization policies first — see js/calls.js header note).
   typingChannel = sb.channel('typing:' + id)
     .on('broadcast', { event: 'typing' }, (payload) => {
       if (payload.payload.user_id === me.id) return;
-      showTyping(payload.payload.name);
+      showTyping();
     })
     .on('broadcast', { event: 'typing-stop' }, (payload) => {
       if (payload.payload.user_id === me.id) return;
@@ -376,6 +382,84 @@ function unsubscribeRoom() {
 }
 
 /* ---------- messages ---------- */
+function updateLoadOlderButton() {
+  const btn = $('loadOlderBtn');
+  if (btn) btn.hidden = !hasOlderMessages;
+}
+
+/* Re-render everything currently loaded (used after prepending an older
+ * page, where day/time separators depend on the previous message). */
+function renderLoadedMessages() {
+  renderedMsgIds = new Set();
+  $('msgList').innerHTML = '';
+  loadedMessages.forEach((m) => appendMessage(m, false));
+}
+
+async function loadOlderMessages() {
+  if (!activeId || !loadedMessages.length || loadingOlder) return;
+  const convId = activeId;
+  const token = openToken;
+  const oldest = loadedMessages[0];
+  loadingOlder = true;
+  const btn = $('loadOlderBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; }
+  try {
+    const r = await sb.from('messages').select('id, conversation_id, sender_id, body, created_at, reply_to_id, kind, media_url, media_path, view_once')
+      .eq('conversation_id', convId).lte('created_at', oldest.created_at)
+      .order('created_at', { ascending: false }).limit(MESSAGE_PAGE);
+    if (r.error) throw r.error;
+    if (token !== openToken || activeId !== convId) return;
+    const older = (r.data || []).slice().reverse()
+      .filter((m) => !loadedMessages.some((x) => x.id === m.id));
+    hasOlderMessages = (r.data || []).length === MESSAGE_PAGE;
+    if (!older.length) { hasOlderMessages = false; updateLoadOlderButton(); return; }
+    await resolveReplyTargets(older);
+    if (token !== openToken || activeId !== convId) return;
+    const list = $('msgList');
+    const prevHeight = list.scrollHeight;
+    const prevTop = list.scrollTop;
+    loadedMessages = older.concat(loadedMessages);
+    renderLoadedMessages();
+    await loadReactions(older.map((m) => m.id));
+    // Keep the reader where they were instead of jumping to the top.
+    list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+    updateLoadOlderButton();
+  } catch (e) {
+    toast('Could not load older messages. Check your connection.', 'error');
+  } finally {
+    loadingOlder = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'Load older messages'; }
+  }
+}
+
+async function resolveReplyTargets(msgs) {
+  const replyIds = [...new Set(msgs.map((m) => m.reply_to_id).filter(Boolean))];
+  const missing = replyIds.filter((x) => !replyTargets.has(x) && !messagesById.has(x));
+  if (!missing.length) return;
+  try {
+    const tr = await sb.from('messages').select('id, sender_id, body, kind').in('id', missing);
+    if (!tr.error) {
+      (tr.data || []).forEach((t) => replyTargets.set(t.id, t));
+      missing.forEach((x) => { if (!replyTargets.has(x)) replyTargets.set(x, null); });
+    }
+  } catch (e) { /* quotes fill in later via ensureReplyTarget */ }
+}
+
+async function loadReactions(ids) {
+  if (!ids.length) return;
+  try {
+    const rr = await sb.from('message_reactions').select('message_id, user_id, emoji').in('message_id', ids);
+    if (!rr.error) {
+      (rr.data || []).forEach((row) => {
+        const list = reactionsByMsg.get(row.message_id) || [];
+        if (!list.some((x) => x.user_id === row.user_id)) list.push(row);
+        reactionsByMsg.set(row.message_id, list);
+      });
+      ids.forEach((x) => renderReactions(x));
+    }
+  } catch (e) { /* reactions are best-effort */ }
+}
+
 function dayKey(iso) { return new Date(iso).toDateString(); }
 
 function senderNameOf(userId) {
@@ -450,6 +534,9 @@ function voiceBubbleHtml(m, foot) {
 function appendMessage(m, scroll) {
   if (renderedMsgIds.has(m.id)) return;
   renderedMsgIds.add(m.id);
+  if (m.conversation_id === activeId && !loadedMessages.some((x) => x.id === m.id)) {
+    loadedMessages.push(m);
+  }
   messagesById.set(m.id, m);
   const list = $('msgList');
   const mine = m.sender_id === me.id;
@@ -543,6 +630,9 @@ function wireMessage(div, m) {
   if (playBtn) playBtn.addEventListener('click', () => toggleVoicePlayback(m));
   const prog = div.querySelector('.voice-prog');
   if (prog) prog.addEventListener('click', (e) => {
+    // View-once means listen through: the recipient may not seek to the
+    // end to trigger the delete without hearing the message.
+    if (m.view_once && m.sender_id !== me.id) return;
     const entry = audioEls.get(m.id);
     if (!entry || !entry.audio.duration) return;
     const r = prog.getBoundingClientRect();
@@ -552,6 +642,7 @@ function wireMessage(div, m) {
 
 function removeMessageElement(msgId) {
   renderedMsgIds.delete(msgId);
+  loadedMessages = loadedMessages.filter((x) => x.id !== msgId);
   messagesById.delete(msgId);
   const el = document.querySelector('#msgList .msg[data-id="' + msgId + '"]');
   if (el) el.remove();
@@ -596,28 +687,57 @@ async function onSend(e) {
   const input = $('msgInput');
   const body = input.value.trim();
   if (!body || !activeId) return;
+  if (body.length > MAX_MESSAGE_CHARS) {
+    toast('Message is too long (max ' + MAX_MESSAGE_CHARS + ' characters).', 'error');
+    return;
+  }
+  // Bind the send to the chat/reply that were active when Send was
+  // pressed, so switching chats mid-send cannot misdirect it.
+  const convId = activeId;
+  const replySnapshot = replyTo;
   input.value = '';
   stopTypingBroadcast();
-  const payload = { conversation_id: activeId, sender_id: me.id, body };
-  if (replyTo) payload.reply_to_id = replyTo.id;
-  let r;
+  const payload = { conversation_id: convId, sender_id: me.id, body };
+  if (replySnapshot) payload.reply_to_id = replySnapshot.id;
+  let r = null;
+  let sendError = null;
   try {
     r = await sb.from('messages').insert(payload).select().single();
-  } catch (err) { toast('Could not send message. Check your connection.', 'error'); return; }
-  if (r.error) { toast('Could not send message: ' + r.error.message, 'error'); return; }
-  clearReply();
-  appendMessage(r.data, true);
-  markRead();
+    if (r.error) sendError = r.error;
+  } catch (err) { sendError = err; }
+  if (sendError) {
+    // Never lose the typed message: put it back (keeping anything typed
+    // since) and restore the reply target, so the user can just retry.
+    if (activeId === convId) {
+      input.value = input.value ? body + ' ' + input.value : body;
+      if (replySnapshot && !replyTo) startReply(replySnapshot.id);
+      input.focus();
+    }
+    toast('Could not send message: ' + (sendError.message || 'check your connection') + ' Your text was restored.', 'error');
+    return;
+  }
+  if (replyTo === replySnapshot) clearReply();
+  if (activeId === convId) {
+    appendMessage(r.data, true);
+    markRead();
+  }
   refreshConversations();
 }
 
 async function markRead() {
   if (!activeId || !me) return;
+  // Use the newest loaded message's server timestamp as the read
+  // position instead of this device's clock: a wrong/fast device clock
+  // would otherwise mark messages read before they were even sent, and
+  // the peer's read ticks compare against this value.
+  const newest = loadedMessages[loadedMessages.length - 1];
+  if (!newest) return;
   try {
-    await sb.from('conversation_participants')
-      .update({ last_read_at: new Date().toISOString() })
+    const r = await sb.from('conversation_participants')
+      .update({ last_read_at: newest.created_at })
       .eq('conversation_id', activeId).eq('user_id', me.id);
-  } catch (e) { /* non-fatal */ }
+    if (r.error) throw r.error;
+  } catch (e) { /* non-fatal: unread badge may stay until next open */ }
   const c = conversations.find((x) => x.id === activeId);
   if (c) { c.unread = 0; renderConversationLists(); }
 }
@@ -790,7 +910,14 @@ async function deleteForEveryone(msgId) {
   const mediaPath = r.data;
   removeMessageElement(msgId);
   if (mediaPath) {
-    try { await sb.storage.from('voice-messages').remove([mediaPath]); } catch (e) { /* best-effort */ }
+    // remove() reports failure in its result, it does not throw — check
+    // it instead of silently claiming the file is gone.
+    try {
+      const rm = await sb.storage.from('voice-messages').remove([mediaPath]);
+      if (rm.error) throw rm.error;
+    } catch (e) {
+      toast('Message deleted, but the audio file could not be removed from storage.', 'error');
+    }
   }
   refreshConversations();
 }
@@ -848,7 +975,7 @@ async function startVoiceRecording() {
     // If the user left the chat while recording, discard the clip
     // instead of showing a preview that could be sent to the wrong chat.
     if (state.convId !== activeId) return;
-    showVoicePreview(blob, mime, duration);
+    showVoicePreview(blob, mime, duration, state.convId);
   };
   recState = state;
   recorder.start(250);
@@ -872,10 +999,10 @@ function stopVoiceRecording() {
   }
 }
 
-function showVoicePreview(blob, mime, duration) {
+function showVoicePreview(blob, mime, duration, convId) {
   const url = URL.createObjectURL(blob);
   const audio = new Audio(url);
-  previewState = { blob, url, mime, duration, audio, playing: false };
+  previewState = { blob, url, mime, duration, audio, playing: false, convId };
   $('voicePrevPlay').innerHTML = icon('play', 16);
   $('voicePrevDur').textContent = formatDuration(duration);
   $('voicePrevProg').style.width = '0%';
@@ -927,29 +1054,59 @@ function baseMime(mime) {
 
 async function sendVoicePreview() {
   if (!previewState || !activeId) return;
+  // The clip belongs to the chat it was recorded in, even if the user
+  // switches chats while it uploads.
+  const state = previewState;
+  const convId = state.convId || activeId;
   const btn = $('voicePrevSend');
   btn.disabled = true;
-  const path = me.id + '/' + (crypto.randomUUID ? crypto.randomUUID() : 'v-' + Date.now()) + extForMime(previewState.mime);
+  const path = me.id + '/' + (crypto.randomUUID ? crypto.randomUUID() : 'v-' + Date.now()) + extForMime(state.mime);
+  let uploaded = false;
   try {
-    const up = await sb.storage.from('voice-messages').upload(path, previewState.blob, {
-      contentType: baseMime(previewState.mime), upsert: false
+    const up = await sb.storage.from('voice-messages').upload(path, state.blob, {
+      contentType: baseMime(state.mime), upsert: false
     });
     if (up.error) throw up.error;
-    const { data } = sb.storage.from('voice-messages').getPublicUrl(path);
+    uploaded = true;
+    // No public URL is stored: playback asks Storage for a short-lived
+    // signed URL (see voicePlaybackUrl), so the file is not reachable
+    // forever by anyone who copies a link. This needs the bucket to be
+    // private with a participant SELECT policy (backend SQL); signed
+    // URLs also work while the bucket is still public.
     const r = await sb.from('messages').insert({
-      conversation_id: activeId, sender_id: me.id, body: '',
-      kind: 'voice', media_url: data.publicUrl, media_path: path, view_once: true
+      conversation_id: convId, sender_id: me.id, body: '',
+      kind: 'voice', media_url: null, media_path: path, view_once: true
     }).select().single();
     if (r.error) throw r.error;
-    cancelVoicePreview();
-    appendMessage(r.data, true);
-    markRead();
+    if (previewState === state) cancelVoicePreview();
+    if (activeId === convId) {
+      appendMessage(r.data, true);
+      markRead();
+    }
     refreshConversations();
   } catch (e) {
+    // The preview stays on screen so the user can retry. If the file
+    // uploaded but the message row failed, remove the orphan file.
+    if (uploaded) {
+      try { await sb.storage.from('voice-messages').remove([path]); } catch (err) { /* orphan cleanup is best-effort */ }
+    }
     toast('Could not send voice message: ' + (e.message || 'error'), 'error');
   } finally {
     btn.disabled = false;
   }
+}
+
+/* Short-lived signed URL for a voice file. Falls back to a legacy
+ * stored public URL only for old messages when signing fails (e.g.
+ * before the private-bucket SQL is applied). */
+async function voicePlaybackUrl(m) {
+  if (m.media_path) {
+    try {
+      const r = await sb.storage.from('voice-messages').createSignedUrl(m.media_path, 3600);
+      if (!r.error && r.data && r.data.signedUrl) return r.data.signedUrl;
+    } catch (e) { /* fall through to legacy URL */ }
+  }
+  return m.media_url || null;
 }
 
 /* ---------- voice playback (view-once consume) ---------- */
@@ -976,19 +1133,32 @@ function stopPlayingAudio() {
   }
 }
 
-function toggleVoicePlayback(m) {
-  if (!m.media_url) return;
+async function toggleVoicePlayback(m) {
+  if (!m.media_path && !m.media_url) return;
   if (playingAudio && playingAudio.msgId === m.id) {
     playingAudio.audio.pause();
     return;
   }
   stopPlayingAudio();
   let entry = audioEls.get(m.id);
+  if (entry && entry.loading) return; // signed URL already being fetched
   if (!entry) {
-    const audio = new Audio(m.media_url);
-    audio.preload = 'metadata';
-    entry = { audio };
+    entry = { audio: null, loading: true };
     audioEls.set(m.id, entry);
+    const url = await voicePlaybackUrl(m);
+    entry.loading = false;
+    if (!url) {
+      audioEls.delete(m.id);
+      toast('Could not load this voice message. It may have been deleted.', 'error');
+      return;
+    }
+    const audio = new Audio(url);
+    audio.preload = 'metadata';
+    entry.audio = audio;
+    audio.addEventListener('error', () => {
+      toast('Could not play voice message. It may have been deleted.', 'error');
+      setVoiceIcon(m.id, false);
+    });
     audio.addEventListener('loadedmetadata', () => {
       const els = voiceEls(m.id);
       if (els && els.dur && isFinite(audio.duration)) els.dur.textContent = formatDuration(audio.duration);
@@ -1019,19 +1189,32 @@ async function onVoiceEnded(m) {
   // Pausing or stopping early never fires 'ended', so it never counts.
   // The sender playing their own voice does NOT delete it.
   if (!m.view_once || m.sender_id === me.id || consumedVoiceIds.has(m.id)) return;
+  let r = null;
   try {
-    const r = await sb.rpc('consume_voice_message', { p_message_id: m.id });
-    if (!r.error && r.data === true) {
-      // Only mark consumed AFTER the server confirms the delete, so a
-      // failed consume can be retried by listening again.
-      consumedVoiceIds.add(m.id);
-      if (m.media_path) {
-        try { await sb.storage.from('voice-messages').remove([m.media_path]); } catch (e) { /* best-effort */ }
-      }
-      removeMessageElement(m.id);
-      refreshConversations();
+    r = await sb.rpc('consume_voice_message', { p_message_id: m.id });
+  } catch (e) { r = { error: e }; }
+  if (!r || r.error || r.data !== true) {
+    // Do not pretend it was deleted: keep the bubble so listening again
+    // retries the consume.
+    toast('Voice message finished, but it could not be deleted. Play it again to retry.', 'error');
+    return;
+  }
+  // Only mark consumed AFTER the server confirms the delete.
+  consumedVoiceIds.add(m.id);
+  removeMessageElement(m.id);
+  refreshConversations();
+  if (m.media_path) {
+    // The file lives in the sender's folder, so under owner-only storage
+    // policies this remove is refused for the recipient. Report that
+    // honestly instead of claiming the audio is gone; permanent file
+    // deletion needs the server-side delete in the backend SQL.
+    try {
+      const rm = await sb.storage.from('voice-messages').remove([m.media_path]);
+      if (rm.error) throw rm.error;
+    } catch (e) {
+      toast('Voice message deleted, but the audio file could not be removed from storage yet.', 'error');
     }
-  } catch (e) { /* best-effort */ }
+  }
 }
 
 /* ---------- typing indicator ---------- */
@@ -1057,8 +1240,7 @@ function stopTypingBroadcast() {
   if (!typingChannel) return;
   typingChannel.send({ type: 'broadcast', event: 'typing-stop', payload: { user_id: me.id } }).catch(() => {});
 }
-function showTyping(name) {
-  typingVisibleFor = name;
+function showTyping() {
   const el = $('typingInd');
   if (!el) return;
   // No name text: the peer's small avatar + three waving dots, like Messenger.
@@ -1068,7 +1250,6 @@ function showTyping(name) {
   typingTimeout = setTimeout(hideTyping, 3000);
 }
 function hideTyping() {
-  typingVisibleFor = null;
   const el = $('typingInd');
   if (el) el.innerHTML = '';
   clearTimeout(typingTimeout);

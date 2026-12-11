@@ -4,7 +4,12 @@
  * browser because every table is protected by Row Level Security.
  * NEVER put a secret key / service_role key in this project.
  */
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+/* Pinned to an exact version (was floating '@2', which silently
+ * changes code under the app). Bump deliberately after testing.
+ * SRI is not usable here: a static import has no integrity attribute,
+ * and the +esm bundle loads further chunks from the same CDN. The CSP
+ * in index.html limits script origins to this CDN + OneSignal. */
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
 
 export const SUPABASE_URL = 'https://fonkaiopgphesajcweej.supabase.co';
 export const SUPABASE_KEY = 'sb_publishable_-NlHyEWiyYOtTaPw8nJNhw_Pv4ak6CU';
@@ -106,7 +111,11 @@ export function colorFor(str) {
 export function initials(name) {
   const p = String(name || '?').trim().split(/\s+/).filter(Boolean);
   if (!p.length) return '?';
-  return ((p[0][0] || '') + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase();
+  const raw = ((p[0][0] || '') + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase();
+  // avatarHtml inserts this into innerHTML: a name starting with '<'
+  // must not become markup.
+  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 export function avatarHtml(p, size) {
   p = p || {};
@@ -114,11 +123,19 @@ export function avatarHtml(p, size) {
   const cls = 'avatar' + (size ? ' ' + size : '');
   const style = 'background:' + colorFor(p.id || name);
   const img = p.avatar_url && /^https:\/\//i.test(p.avatar_url)
-    ? '<img src="' + p.avatar_url.replace(/"/g, '') + '" alt="" loading="lazy" onerror="this.remove()">'
+    ? '<img src="' + p.avatar_url.replace(/"/g, '') + '" alt="" loading="lazy">'
     : '<span>' + initials(name) + '</span>';
   const dot = p.id ? '<span class="dot' + (PC.state.online.has(p.id) ? ' on' : '') + '"></span>' : '';
   return '<span class="' + cls + '" style="' + style + '">' + img + dot + '</span>';
 }
+
+/* Broken avatar photo -> remove the <img> (coloured circle remains,
+ * same as the old inline handler). Capture phase because image error events do not bubble. This
+ * replaces the old inline onerror attribute, which the CSP forbids. */
+document.addEventListener('error', (e) => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG' && t.closest && t.closest('.avatar')) t.remove();
+}, true);
 
 /* ---------- inline SVG icons (no emoji anywhere) ---------- */
 const P = {

@@ -39,9 +39,15 @@ export function initPeople(user) {
 
 export async function loadPeople() {
   if (!me) return;
+  await loadFriendships();
   let r;
   try {
-    r = await sb.from('profiles').select('id, username, full_name, bio, avatar_url, is_public, created_at')
+    // Public columns only for the whole directory. bio / created_at are
+    // private-profile details and are fetched below only for people
+    // whose details I am allowed to see (public, friend, or pending).
+    // NOTE: this is client hygiene, not the lock itself — the real
+    // enforcement is the backend profile view/RPC + column grants.
+    r = await sb.from('profiles').select('id, username, full_name, avatar_url, is_public')
       .neq('id', me.id).order('created_at', { ascending: false }).limit(200);
   } catch (e) {
     $('peopleGrid').innerHTML = '<div class="empty">Could not load people. Check your connection.</div>';
@@ -52,7 +58,18 @@ export async function loadPeople() {
     return;
   }
   people = r.data || [];
-  await loadFriendships();
+  const detailIds = people
+    .filter((p) => canSeeDetails(p, friendshipStateOf(p.id)))
+    .map((p) => p.id);
+  if (detailIds.length) {
+    try {
+      const dr = await sb.from('profiles').select('id, bio, created_at').in('id', detailIds);
+      if (!dr.error) {
+        const byId = new Map((dr.data || []).map((d) => [d.id, d]));
+        people = people.map((p) => Object.assign({}, p, byId.get(p.id) || {}));
+      }
+    } catch (e) { /* bios are best-effort */ }
+  }
   const req = await loadRequests();
   incoming = req.incoming;
   outgoing = req.outgoing;

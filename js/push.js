@@ -125,18 +125,14 @@ export function setPushUser(userId, username) {
   }
 }
 
-/* Unlink the push subscription from the user on log out. Never throws. */
+/* Unlink the push subscription from the user on log out. Never throws.
+ * Returns a promise so logout can wait for the unlink before reloading
+ * the page (a reload would otherwise kill the queued OneSignal call). */
 export function clearPushUser() {
-  try {
-    const q = deferredQueue();
-    if (!q) return;
-    q.push(async function (OneSignal) {
-      try { await OneSignal.logout(); }
-      catch (e) { console.warn('OneSignal logout failed', e); }
-    });
-  } catch (e) {
-    console.warn('OneSignal logout failed', e);
-  }
+  return runOneSignal(async function (OneSignal) {
+    try { await OneSignal.logout(); }
+    catch (e) { console.warn('OneSignal logout failed', e); }
+  });
 }
 
 /* Current push state for the Settings screen. Never throws; on any failure
