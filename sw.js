@@ -21,13 +21,15 @@ try {
  * any failure degrades to a plain network fetch. Bump CACHE on each release
  * so old caches are dropped on activate.
  */
-const CACHE = 'pingchat-v11';
+const CACHE = 'pingchat-v13';
 const SHELL = [
   './',
   'index.html',
   'manifest.webmanifest',
   'css/app.css',
   'js/app.js',
+  'js/theme-init.js',
+  'js/push.js',
   'js/config.js',
   'js/auth.js',
   'js/chats.js',

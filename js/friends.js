@@ -103,7 +103,6 @@ export async function loadBlocks() {
 }
 
 export function isBlockedByMe(userId) { return blocksByMe.has(userId); }
-export function isBlockedBy(userId) { return blockedBy.has(userId); }
 export function isBlockedEither(userId) { return blocksByMe.has(userId) || blockedBy.has(userId); }
 
 /* 'i_blocked' | 'blocked_me' | 'none' — direct query, no cache needed,
@@ -168,7 +167,7 @@ async function submitReport() {
   const checked = document.querySelector('input[name="reportReason"]:checked');
   const reason = checked ? checked.value : '';
   if (!reason) { toast('Choose a reason for the report.', 'error'); return; }
-  const details = $('reportDetails').value.trim() || null;
+  const details = $('reportDetails').value.trim().slice(0, 500) || null;
   try {
     const r = await sb.from('reports').insert({
       reporter_id: me.id, reported_id: reportTarget.id, reason, details
@@ -221,6 +220,8 @@ export async function cancelFriendRequest(addresseeId) {
 }
 
 /* ---------- lists ---------- */
+/* Pending either way = allowed to see full details (see canSeeDetails),
+ * so requesting bio/created_at here is intentional. */
 export async function loadRequests() {
   if (!me) return { incoming: [], outgoing: [] };
   let rows = [];
@@ -251,6 +252,7 @@ export async function loadRequests() {
   };
 }
 
+/* Friends only = allowed to see full details. */
 export async function loadFriendProfiles() {
   if (!me) return [];
   const ids = [...cache.entries()].filter(([, s]) => s === 'friends').map(([id]) => id);
@@ -278,13 +280,26 @@ export function canSeeDetails(profile, status) {
  * Message / Audio call / Video call buttons (friends only), friendship
  * actions (Add Friend / Accept / Decline / Request sent), profile info
  * (bio, Member since, friend status), then Clear chat / Block / Report. */
-export async function openProfilePreview(profile) {
-  if (!profile || !me) return;
-  if (profile.id === me.id) { location.hash = '#/profile'; return; }
+export async function openProfilePreview(profileIn) {
+  if (!profileIn || !me) return;
+  if (profileIn.id === me.id) { location.hash = '#/profile'; return; }
+  const status = await getFriendshipStatus(profileIn.id);
+  const blocked = isBlockedEither(profileIn.id);
+  const canSee = canSeeDetails(profileIn, status);
+  // Work on a copy: private details are dropped when not allowed, and
+  // fetched on demand when allowed but the caller only loaded the
+  // public columns (chat list, call list).
+  const profile = Object.assign({}, profileIn);
+  if (!canSee) {
+    delete profile.bio;
+    delete profile.created_at;
+  } else if (profile.bio === undefined || profile.created_at === undefined) {
+    try {
+      const dr = await sb.from('profiles').select('bio, created_at').eq('id', profile.id).maybeSingle();
+      if (!dr.error && dr.data) Object.assign(profile, dr.data);
+    } catch (e) { /* details are best-effort */ }
+  }
   previewProfile = profile;
-  const status = await getFriendshipStatus(profile.id);
-  const blocked = isBlockedEither(profile.id);
-  const canSee = canSeeDetails(profile, status);
   $('pvAvatar').innerHTML = avatarHtml(profile, 'lg');
   $('pvName').textContent = profile.full_name || profile.username;
   $('pvUsername').textContent = '@' + profile.username;

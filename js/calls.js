@@ -1,9 +1,34 @@
 /* PingChat v2 — calls: WebRTC audio/video calls.
- * Signaling: Supabase Realtime Broadcast on a per-user channel `calls:<userId>`.
- * Media: peer-to-peer WebRTC, Google free STUN + free OpenRelay TURN
- * (see js/call-config.js). Without TURN, calls between two phones on
- * mobile data usually connect at the signaling level but carry no audio.
+ * Signaling: Supabase Realtime Broadcast on the PRIVATE per-user topic
+ * `user-<userId>` (config: { private: true }). Media: peer-to-peer
+ * WebRTC, Google free STUN + free OpenRelay TURN (see
+ * js/call-config.js). Without TURN, calls between two phones on mobile
+ * data usually connect at the signaling level but carry no audio.
  * Call rows live in the `calls` table (status: ringing/accepted/declined/missed/ended).
+ *
+ * PRIVATE CHANNELS — deploy sequencing matters:
+ * Call signaling (`user-<uid>`), typing (`conv-<conversationId>`,
+ * js/chats.js) and presence (`presence-global`, js/app.js) all join
+ * with { config: { private: true } }, so Realtime checks the RLS
+ * policies on realtime.messages (SELECT = receive, INSERT = send)
+ * before letting a client join. Therefore:
+ *   1. The SQL policies for these exact topics must be applied
+ *      BEFORE or together with deploying this client — without them
+ *      every private join is refused and calls/typing/presence break.
+ *      (Policies written for the old public topics `calls:<uid>`,
+ *      `typing:<conversationId>` and `online` do NOT cover the new
+ *      topics.)
+ *   2. Deploy the updated web client and the updated Android client
+ *      (both use the same topics and payloads).
+ *   3. Only AFTER both updated clients are in users' hands, turn OFF
+ *      "Allow public access" in the Supabase Dashboard Realtime
+ *      settings. Turning it off earlier breaks old clients still on
+ *      the public topics; leaving it on means the old public topics
+ *      remain joinable by anyone with the publishable key.
+ * js/app.js calls sb.realtime.setAuth(session token) before any of
+ * these channels subscribe, and again on token refresh.
+ * onOffer still verifies the calls-table row before ringing, so a
+ * spoofed offer cannot ring the phone even if a policy is too loose.
  */
 import { sb, PC, toast, avatarHtml, timeAgo, icon, ringtoneEnabled } from './config.js';
 import { ICE_SERVERS, CALL_TIMEOUT_MS } from './call-config.js';
@@ -17,6 +42,7 @@ let myChannel = null;
 let callsInitialized = false;
 const peerChannels = new Map();
 let current = null; // active or ringing call state
+let callStarting = false; // double-tap guard while startCall is in flight
 let ringCtx = null;
 let ringOsc = null;
 let ringGain = null;
@@ -38,7 +64,7 @@ export function initCalls(user) {
     }
   });
   if (myChannel) return;
-  myChannel = sb.channel('calls:' + user.id)
+  myChannel = sb.channel('user-' + user.id, { config: { private: true } })
     .on('broadcast', { event: 'call-offer' }, ({ payload }) => onOffer(payload))
     .on('broadcast', { event: 'call-answer' }, ({ payload }) => onAnswer(payload))
     .on('broadcast', { event: 'ice-candidate' }, ({ payload }) => onCandidate(payload))
@@ -56,7 +82,7 @@ export function initCalls(user) {
  * after a successful subscription; a failed channel is never cached. */
 async function peerChannel(peerId) {
   if (peerChannels.has(peerId)) return peerChannels.get(peerId);
-  const ch = sb.channel('calls:' + peerId);
+  const ch = sb.channel('user-' + peerId, { config: { private: true } });
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Signaling channel timed out')), 10000);
@@ -140,6 +166,15 @@ function stopRingtone() {
 
 /* ---------- outgoing call ---------- */
 export async function startCall(conversationId, peer, kind) {
+  // `current` is only set after several awaits, so a fast double-tap
+  // used to start two calls. This flag is set synchronously.
+  if (callStarting) return;
+  callStarting = true;
+  try { await startCallInner(conversationId, peer, kind); }
+  finally { callStarting = false; }
+}
+
+async function startCallInner(conversationId, peer, kind) {
   if (!me) return;
   if (current) { toast('You are already in a call.', 'error'); return; }
   if (!peer || !peer.id) { toast('Cannot call this person right now.', 'error'); return; }
@@ -196,19 +231,14 @@ export async function startCall(conversationId, peer, kind) {
 
 /* ---------- incoming call ---------- */
 async function onOffer(payload) {
-  if (!payload || !payload.callId) return;
+  if (!payload || !payload.callId || !payload.from || !payload.from.id) return;
   if (current) {
     // Busy: auto-decline so the caller is not left ringing.
     await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
     return;
   }
-  // Blocked callers never get through: auto-decline silently.
-  const blockDir = await checkBlockDirection(payload.from.id);
-  if (blockDir !== 'none') {
-    await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
-    await updateCall(payload.callId, { status: 'declined' });
-    return;
-  }
+  // Claim the call slot synchronously, before any await, so two offers
+  // arriving together cannot both ring (competing-offer race).
   current = {
     callId: payload.callId, conversationId: payload.conversationId,
     peerId: payload.from.id, peer: { id: payload.from.id, full_name: payload.from.name, username: '' },
@@ -216,6 +246,33 @@ async function onOffer(payload) {
     direction: 'incoming', status: 'ringing', offer: payload.sdp,
     startedAt: null, timerId: null, timeoutId: null, pendingCandidates: []
   };
+  const dropOffer = async (decline) => {
+    if (current && current.callId === payload.callId) current = null;
+    if (decline) await sendSignal(payload.from.id, 'call-decline', { callId: payload.callId });
+  };
+  // Even on the private channel, do not trust payload.from on its
+  // own (a signed-in user may be allowed to INSERT to a friend's
+  // topic): a real
+  // caller first inserts a `calls` row (caller = them, callee = me,
+  // status ringing). A spoofed offer has no such row and is dropped.
+  try {
+    const row = await sb.from('calls').select('id, caller_id, callee_id, status')
+      .eq('id', payload.callId).maybeSingle();
+    const c = row.data;
+    if (row.error || !c || c.caller_id !== payload.from.id || c.callee_id !== me.id || c.status !== 'ringing') {
+      await dropOffer(false);
+      return;
+    }
+  } catch (e) { await dropOffer(false); return; }
+  if (!current || current.callId !== payload.callId) return; // cancelled meanwhile
+  // Blocked callers never get through: auto-decline silently.
+  const blockDir = await checkBlockDirection(payload.from.id);
+  if (blockDir !== 'none') {
+    await updateCall(payload.callId, { status: 'declined' });
+    await dropOffer(true);
+    return;
+  }
+  if (!current || current.callId !== payload.callId) return;
   // Resolve the caller's profile for a proper avatar/name.
   try {
     const pr = await sb.from('profiles').select('id, username, full_name, avatar_url').eq('id', payload.from.id).maybeSingle();
@@ -240,6 +297,7 @@ async function onOffer(payload) {
 export async function acceptCall() {
   const c = current;
   if (!c || c.status !== 'ringing') return;
+  c.status = 'connecting'; // double-tap Accept must not answer twice
   clearTimeout(c.timeoutId);
   stopRingtone();
   $('incomingModal').hidden = true;
@@ -255,6 +313,10 @@ export async function acceptCall() {
     return;
   }
 
+  if (current !== c) { // caller cancelled while permission was pending
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
   const pc = makePeerConnection(c.callId, c.peerId);
   stream.getTracks().forEach((t) => pc.addTrack(t, stream));
   c.pc = pc;
@@ -563,7 +625,7 @@ export async function renderCallFriends() {
   const missing = partnerIds.filter((id) => !byId.has(id));
   if (missing.length) {
     try {
-      const pr = await sb.from('profiles').select('id, username, full_name, bio, avatar_url, is_public, created_at').in('id', missing);
+      const pr = await sb.from('profiles').select('id, username, full_name, avatar_url, is_public').in('id', missing);
       (pr.data || []).forEach((p) => byId.set(p.id, p));
     } catch (e) { /* ignore */ }
   }
